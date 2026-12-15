@@ -285,6 +285,18 @@ def _seed_companies_drives_applications(session, admin: Admin) -> None:
     """Create realistic recruiting companies, placement drives, and applications."""
     existing_companies = session.execute(select(func.count(Company.id))).scalar_one() or 0
     if existing_companies > 0:
+        legacy_2025_drive = session.execute(
+            select(PlacementDrive)
+            .join(Company)
+            .where(
+                Company.name == "InfraGrid Solutions",
+                PlacementDrive.title == "Process & Operations Analyst — 2025 Batch",
+                PlacementDrive.is_demo.is_(True),
+                PlacementDrive.eligible_branches == "CE,CHE,ME,EE,Comm&Mgmt",
+            )
+        ).scalar_one_or_none()
+        if legacy_2025_drive is not None:
+            legacy_2025_drive.eligible_branches = "ALL"
         return
 
     companies_data = [
@@ -433,7 +445,7 @@ def _seed_companies_drives_applications(session, admin: Admin) -> None:
             "package_lpa": 7.80,
             "min_cgpa": 6.00,
             "max_backlogs": 2,
-            "eligible_branches": "CE,CHE,ME,EE,Comm&Mgmt",
+            "eligible_branches": "ALL",
             "eligible_graduation_year": 2025,
             "min_internships": 0,
             "min_aptitude_score": 40.0,

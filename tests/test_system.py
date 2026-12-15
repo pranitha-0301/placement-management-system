@@ -181,9 +181,13 @@ def test_authentication_and_eligibility_and_application_lifecycle() -> None:
         assert res_after_skill.is_eligible is True
 
         ok_app, app_msg, app_obj = submit_application(
-            session, student_id=stu.id, drive_id=drive_ok.id
+            session,
+            student_id=stu.id,
+            drive_id=drive_ok.id,
+            remarks="I am interested in this software engineering role.",
         )
         assert ok_app and app_obj is not None, app_msg
+        assert app_obj.remarks == "I am interested in this software engineering role."
 
         # 4. Update application status to Selected -> updates student placement state
         ok_upd, _ = update_application_status(

@@ -6,7 +6,7 @@ A full-stack campus **Placement Drive Management System** built with **Python**,
 
 - **Role-Based Authentication:** Separate Student and Admin login & registration using `bcrypt` password hashing.
 - **Automated Eligibility Engine:** Evaluates minimum CGPA, maximum active backlogs, eligible branches, graduation year, minimum internships, aptitude score, required skills, and application deadlines. Ineligible students are blocked from applying with clear per-criterion explanations.
-- **Student Dashboard:** View verified academic profile, update permitted profile fields, manage skills & certifications, inspect drive eligibility, apply to open drives, and track application statuses.
+- **Student Dashboard:** View verified academic profile, update permitted profile fields, manage skills & certifications, see eligible drives first, apply with an optional recruiter message, and track application statuses.
 - **Admin Dashboard:** Live PostgreSQL KPIs, student management, company & drive creation, eligibility rule configuration, application status pipeline updates, interactive Plotly analytics, and CSV report exports.
 - **Kaggle Data Pipeline:** Preserves raw Kaggle CSVs under `data/raw/`, validates and standardizes records into `data/processed/`, and seeds PostgreSQL alongside clearly labelled `[DEMO]` company/drive/application records.
 

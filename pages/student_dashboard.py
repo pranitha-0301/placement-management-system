@@ -103,7 +103,7 @@ def render_student_dashboard() -> None:
     if section == "Overview & Profile":
         _render_profile_section(student, my_apps)
     elif section == "Placement Drives & Eligibility":
-        _render_drives_section(student_id, drive_rows)
+        _render_drives_section(student, drive_rows)
     elif section == "My Applications":
         _render_applications_section(student_id, my_apps)
     elif section == "Skills & Certifications":
@@ -216,7 +216,7 @@ def _render_profile_section(student, my_apps: list) -> None:
                 st.dataframe(recent_df, width="stretch", hide_index=True)
 
 
-def _render_drives_section(student_id: int, drive_rows: list[dict]) -> None:
+def _render_drives_section(student, drive_rows: list[dict]) -> None:
     st.subheader("Placement Drives & Automatic Eligibility Check")
     f1, f2, f3 = st.columns([2, 1, 1])
     with f1:
@@ -255,6 +255,8 @@ def _render_drives_section(student_id: int, drive_rows: list[dict]) -> None:
     if not filtered:
         st.info("No placement drives match your current filters.")
         return
+
+    filtered.sort(key=lambda row: not row["eligibility"].is_eligible)
 
     for row in filtered:
         drive = row["drive"]
@@ -306,24 +308,36 @@ def _render_drives_section(student_id: int, drive_rows: list[dict]) -> None:
                 if app is not None:
                     st.info(f"Status: **{app.status}**")
                 elif elig.is_eligible:
-                    if st.button(
-                        "Apply Now",
-                        key=f"apply_btn_{drive.id}",
-                        type="primary",
-                        width="stretch",
-                    ):
-                        try:
-                            with get_db_session() as session:
-                                ok, msg, _ = submit_application(
-                                    session, student_id=student_id, drive_id=drive.id
-                                )
-                            if ok:
-                                st.success(msg)
-                                st.rerun()
-                            else:
-                                st.error(msg)
-                        except Exception as exc:
-                            st.error(f"Application submission failed: {exc}")
+                    with st.expander("Apply to this role"):
+                        with st.form(f"apply_form_{drive.id}"):
+                            st.caption(
+                                f"Applying as {student.full_name} ({student.roll_number}) • "
+                                f"{student.email} • {student.branch}, Batch {student.graduation_year}"
+                            )
+                            application_message = st.text_area(
+                                "Message to the recruiter (optional)",
+                                placeholder="Share why you are interested in this role.",
+                                key=f"application_message_{drive.id}",
+                            )
+                            submitted = st.form_submit_button(
+                                "Submit Application", type="primary", width="stretch"
+                            )
+                        if submitted:
+                            try:
+                                with get_db_session() as session:
+                                    ok, msg, _ = submit_application(
+                                        session,
+                                        student_id=student.id,
+                                        drive_id=drive.id,
+                                        remarks=application_message,
+                                    )
+                                if ok:
+                                    st.success(msg)
+                                    st.rerun()
+                                else:
+                                    st.error(msg)
+                            except Exception as exc:
+                                st.error(f"Application submission failed: {exc}")
                 else:
                     st.button(
                         "Ineligible to Apply",
