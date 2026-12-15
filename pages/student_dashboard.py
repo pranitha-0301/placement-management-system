@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+import html
+from datetime import date
+
 import pandas as pd
 import streamlit as st
 
+from config import ACHIEVEMENT_CATEGORIES
 from database.connection import get_db_session
+from modules.achievements import (
+    get_achievement_document,
+    list_student_achievements,
+    provide_additional_achievement_info,
+    submit_achievement,
+)
 from modules.applications import list_applications, submit_application, withdraw_application
 from modules.eligibility import get_student_drive_overview
 from modules.students import (
@@ -16,7 +26,12 @@ from modules.students import (
     update_student_permitted_profile,
     upsert_student_skill,
 )
-from utils.ui_theme import inject_corporate_theme, render_kpi_card, render_page_header
+from utils.ui_theme import (
+    inject_corporate_theme,
+    render_kpi_card,
+    render_page_header,
+    verification_status_badge_html,
+)
 
 
 def render_student_dashboard() -> None:
@@ -37,6 +52,7 @@ def render_student_dashboard() -> None:
                 return
             drive_rows = get_student_drive_overview(session, student_id)
             my_apps = list_applications(session, student_id=student_id)
+            my_achievements = list_student_achievements(session, student_id)
     except Exception as exc:
         st.error(f"Database error while loading student dashboard: {exc}")
         return
@@ -53,6 +69,7 @@ def render_student_dashboard() -> None:
                 "Placement Drives & Eligibility",
                 "My Applications",
                 "Skills & Certifications",
+                "Achievements & Verification",
             ],
             key="student_nav",
         )
@@ -101,16 +118,18 @@ def render_student_dashboard() -> None:
         render_kpi_card("Placement Status", status_title, status_sub)
 
     if section == "Overview & Profile":
-        _render_profile_section(student, my_apps)
+        _render_profile_section(student, my_apps, my_achievements)
     elif section == "Placement Drives & Eligibility":
         _render_drives_section(student, drive_rows)
     elif section == "My Applications":
         _render_applications_section(student_id, my_apps)
     elif section == "Skills & Certifications":
         _render_skills_certs_section(student_id, student)
+    elif section == "Achievements & Verification":
+        _render_achievements_section(student_id, my_achievements)
 
 
-def _render_profile_section(student, my_apps: list) -> None:
+def _render_profile_section(student, my_apps: list, my_achievements: list) -> None:
     col_left, col_right = st.columns([1.1, 1], gap="large")
 
     with col_left:
@@ -214,6 +233,28 @@ def _render_profile_section(student, my_apps: list) -> None:
                     ]
                 )
                 st.dataframe(recent_df, width="stretch", hide_index=True)
+
+        with st.container(border=True):
+            st.markdown("#### Achievement Verification Status")
+            if my_achievements:
+                ach_df = pd.DataFrame(
+                    [
+                        {
+                            "Title": a.title,
+                            "Category": a.achievement_type,
+                            "Organization": a.organization,
+                            "Status": a.status,
+                            "Admin Remarks": a.admin_remarks or "-",
+                        }
+                        for a in my_achievements[:5]
+                    ]
+                )
+                st.dataframe(ach_df, width="stretch", hide_index=True)
+            else:
+                st.caption(
+                    "No achievement verification requests yet. Use 'Achievements & Verification' "
+                    "in the sidebar to submit certifications, internships, or hackathons."
+                )
 
 
 def _render_drives_section(student, drive_rows: list[dict]) -> None:
@@ -551,6 +592,194 @@ def _render_skills_certs_section(student_id: int, student) -> None:
                                 st.error(msg)
                         except Exception as exc:
                             st.error(f"Error removing certification: {exc}")
+
+
+def _render_achievements_section(student_id: int, my_achievements: list) -> None:
+    """Allow students to submit achievements with evidence and respond to admin remarks."""
+    pending_cnt = sum(1 for a in my_achievements if a.status == "Pending Verification")
+    verified_cnt = sum(1 for a in my_achievements if a.status == "Verified")
+    more_info_cnt = sum(1 for a in my_achievements if a.status == "More Information Required")
+    rejected_cnt = sum(1 for a in my_achievements if a.status == "Rejected")
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        render_kpi_card("Pending Verification", str(pending_cnt), "Awaiting Admin Review", navy=True)
+    with k2:
+        render_kpi_card("Verified", str(verified_cnt), "Admin Evidence Confirmed")
+    with k3:
+        render_kpi_card("More Information Required", str(more_info_cnt), "Action Needed", navy=True)
+    with k4:
+        render_kpi_card("Rejected", str(rejected_cnt), "Not Approved")
+
+    col_submit, col_list = st.columns([1, 1.35], gap="large")
+
+    with col_submit:
+        with st.container(border=True):
+            st.subheader("Submit Achievement for Verification")
+            st.caption(
+                "Submissions start as Pending Verification and are reviewed by the Training & "
+                "Placement Cell before being marked Verified."
+            )
+            with st.form("submit_achievement_form", clear_on_submit=True):
+                ach_title = st.text_input("Achievement Title*", placeholder="e.g. AWS Cloud Practitioner")
+                c_cat, c_date = st.columns(2)
+                with c_cat:
+                    ach_category = st.selectbox("Achievement Category*", ACHIEVEMENT_CATEGORIES)
+                with c_date:
+                    completion_dt = st.date_input("Completion Date*", value=date.today(), max_value=date.today())
+                ach_org = st.text_input("Issuing Organization*", placeholder="e.g. Amazon Web Services")
+                c_id, c_url = st.columns(2)
+                with c_id:
+                    cert_id = st.text_input("Certificate ID (optional)")
+                with c_url:
+                    verif_url = st.text_input(
+                        "Official Verification URL (optional)",
+                        placeholder="https://...",
+                    )
+                stu_notes = st.text_area(
+                    "Additional Context (optional)",
+                    placeholder="Briefly describe the achievement or credential details.",
+                    height=80,
+                )
+                uploaded_doc = st.file_uploader(
+                    "Supporting Certificate / Document* (PDF, JPG, PNG • Max 5 MB)",
+                    type=["pdf", "jpg", "jpeg", "png"],
+                    key="ach_doc_upload",
+                )
+                submitted = st.form_submit_button(
+                    "Submit for Verification", type="primary", width="stretch"
+                )
+                if submitted:
+                    doc_name = uploaded_doc.name if uploaded_doc is not None else None
+                    doc_bytes = uploaded_doc.getvalue() if uploaded_doc is not None else None
+                    try:
+                        with get_db_session() as session:
+                            ok, msg, _ = submit_achievement(
+                                session,
+                                student_id=student_id,
+                                achievement_type=ach_category,
+                                title=ach_title,
+                                organization=ach_org,
+                                completion_date=completion_dt,
+                                certificate_id=cert_id,
+                                verification_url=verif_url,
+                                document_name=doc_name,
+                                document_bytes=doc_bytes,
+                                student_notes=stu_notes,
+                            )
+                        if ok:
+                            st.success(msg)
+                            st.rerun()
+                        else:
+                            st.error(msg)
+                    except Exception as exc:
+                        st.error(f"Could not submit achievement: {exc}")
+
+    with col_list:
+        with st.container(border=True):
+            st.subheader("My Achievement Verifications")
+            if not my_achievements:
+                st.info("You have not submitted any achievements for verification yet.")
+                return
+
+            for item in my_achievements:
+                badge_html = verification_status_badge_html(item.status)
+                with st.container(border=True):
+                    st.markdown(
+                        f"<strong>{html.escape(item.title)}</strong> &nbsp; {badge_html}",
+                        unsafe_allow_html=True,
+                    )
+                    st.caption(
+                        f"{item.achievement_type} • {item.organization} • Completed: {item.completion_date} • "
+                        f"Submitted: {item.submitted_at.strftime('%Y-%m-%d %H:%M')}"
+                    )
+
+                    meta_parts = []
+                    if item.certificate_id:
+                        meta_parts.append(f"Certificate ID: `{item.certificate_id}`")
+                    if item.verification_method:
+                        meta_parts.append(f"Method: `{item.verification_method}`")
+                    if meta_parts:
+                        st.markdown(" | ".join(meta_parts))
+
+                    if item.verification_url:
+                        st.markdown(f"Official Verification Link: [{item.verification_url}]({item.verification_url})")
+
+                    if item.admin_remarks:
+                        if item.status == "Rejected":
+                            st.error(f"Admin Remarks: {item.admin_remarks}")
+                        elif item.status == "More Information Required":
+                            st.warning(f"Admin Remarks: {item.admin_remarks}")
+                        else:
+                            st.info(f"Admin Remarks: {item.admin_remarks}")
+
+                    # Authorized student download of own document
+                    try:
+                        with get_db_session() as session:
+                            doc_ok, _, doc_bytes, doc_name, doc_mime = get_achievement_document(
+                                session,
+                                verification_id=item.verification_id,
+                                actor_role="student",
+                                actor_id=student_id,
+                            )
+                        if doc_ok and doc_bytes and doc_name:
+                            st.download_button(
+                                f"Download Uploaded Proof ({doc_name})",
+                                data=doc_bytes,
+                                file_name=doc_name,
+                                mime=doc_mime or "application/octet-stream",
+                                key=f"stu_dl_ach_{item.verification_id}",
+                            )
+                    except Exception:
+                        pass
+
+                    if item.status == "More Information Required":
+                        with st.expander("Provide Additional Information Requested by Admin", expanded=True):
+                            with st.form(f"stu_more_info_{item.verification_id}"):
+                                add_notes = st.text_area(
+                                    "Clarification / Additional Details*",
+                                    value=item.student_notes or "",
+                                    key=f"stu_notes_{item.verification_id}",
+                                )
+                                upd_cert_id = st.text_input(
+                                    "Certificate ID (optional)",
+                                    value=item.certificate_id or "",
+                                    key=f"stu_cid_{item.verification_id}",
+                                )
+                                upd_url = st.text_input(
+                                    "Official Verification URL (optional)",
+                                    value=item.verification_url or "",
+                                    key=f"stu_url_{item.verification_id}",
+                                )
+                                upd_doc = st.file_uploader(
+                                    "Replace Supporting Document (optional PDF, JPG, PNG • Max 5 MB)",
+                                    type=["pdf", "jpg", "jpeg", "png"],
+                                    key=f"stu_reupload_{item.verification_id}",
+                                )
+                                if st.form_submit_button(
+                                    "Submit Additional Information",
+                                    type="primary",
+                                    width="stretch",
+                                ):
+                                    try:
+                                        with get_db_session() as session:
+                                            ok, msg = provide_additional_achievement_info(
+                                                session,
+                                                verification_id=item.verification_id,
+                                                student_id=student_id,
+                                                student_notes=add_notes,
+                                                certificate_id=upd_cert_id,
+                                                verification_url=upd_url,
+                                                document_name=upd_doc.name if upd_doc else None,
+                                                document_bytes=upd_doc.getvalue() if upd_doc else None,
+                                            )
+                                        if ok:
+                                            st.success(msg)
+                                            st.rerun()
+                                        else:
+                                            st.error(msg)
+                                    except Exception as exc:
+                                        st.error(f"Could not submit clarification: {exc}")
 
 
 if __name__ == "__main__":

@@ -2,13 +2,31 @@
 
 from __future__ import annotations
 
+import base64
+import html
 from datetime import date, timedelta
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
-from config import APPLICATION_STATUSES, DRIVE_STATUSES, VALID_BRANCHES, VALID_GRADUATION_YEARS
+from config import (
+    ACHIEVEMENT_CATEGORIES,
+    APPLICATION_STATUSES,
+    DRIVE_STATUSES,
+    VALID_BRANCHES,
+    VALID_GRADUATION_YEARS,
+    VERIFICATION_METHODS,
+    VERIFICATION_STATUSES,
+)
 from database.connection import get_db_session
+from modules.achievements import (
+    get_achievement_document,
+    get_achievement_verification_kpis,
+    list_all_achievements,
+    list_distinct_achievement_organizations,
+    review_achievement,
+)
 from modules.analytics import (
     build_application_status_chart,
     build_branch_placement_chart,
@@ -34,7 +52,12 @@ from modules.students import (
     delete_student,
     list_students,
 )
-from utils.ui_theme import inject_corporate_theme, render_kpi_card, render_page_header
+from utils.ui_theme import (
+    inject_corporate_theme,
+    render_kpi_card,
+    render_page_header,
+    verification_status_badge_html,
+)
 
 PLOTLY_CONFIG = {"displayModeBar": False}
 
@@ -62,6 +85,7 @@ def render_admin_dashboard() -> None:
                 "Manage Students",
                 "Companies & Drives",
                 "Applications & Status",
+                "Achievement Verification",
                 "Reports & Export",
             ],
             key="admin_nav",
@@ -93,6 +117,8 @@ def render_admin_dashboard() -> None:
         _render_companies_drives_section(admin_id, kpis)
     elif section == "Applications & Status":
         _render_applications_section(kpis)
+    elif section == "Achievement Verification":
+        _render_achievement_verification_section(admin_id)
     elif section == "Reports & Export":
         _render_reports_section()
 
@@ -948,6 +974,310 @@ def _render_reports_section() -> None:
                 mime="text/csv",
                 width="stretch",
             )
+
+
+def _render_achievement_verification_section(admin_id: int) -> None:
+    """Render the dedicated Admin Achievement Verification management page."""
+    try:
+        with get_db_session() as session:
+            verif_kpis = get_achievement_verification_kpis(session)
+            org_options = ["All"] + list_distinct_achievement_organizations(session)
+    except Exception as exc:
+        st.error(f"Error loading achievement verification metrics: {exc}")
+        return
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    with k1:
+        render_kpi_card(
+            "Total Submissions",
+            f"{verif_kpis['total_submissions']:,}",
+            "All Achievement Claims",
+            navy=True,
+        )
+    with k2:
+        render_kpi_card(
+            "Pending Verifications",
+            f"{verif_kpis['pending_verifications']:,}",
+            "Awaiting Review",
+        )
+    with k3:
+        render_kpi_card(
+            "Verified Achievements",
+            f"{verif_kpis['verified_achievements']:,}",
+            "Evidence Confirmed",
+            navy=True,
+        )
+    with k4:
+        render_kpi_card(
+            "Rejected Achievements",
+            f"{verif_kpis['rejected_achievements']:,}",
+            "Declined",
+        )
+    with k5:
+        render_kpi_card(
+            "More Info Requested",
+            f"{verif_kpis['more_info_requested']:,}",
+            "Pending Student Response",
+            navy=True,
+        )
+
+    with st.container(border=True):
+        st.subheader("Achievement Verification Queue")
+        f1, f2, f3, f4 = st.columns([1.4, 1, 1.1, 1.1])
+        with f1:
+            student_q = st.text_input(
+                "Filter by Student (Name, Roll No, or Email)",
+                key="adm_ach_student_q",
+            )
+        with f2:
+            cat_filter = st.selectbox(
+                "Achievement Category",
+                ["All"] + ACHIEVEMENT_CATEGORIES,
+                key="adm_ach_cat",
+            )
+        with f3:
+            org_filter = st.selectbox(
+                "Organization",
+                org_options,
+                key="adm_ach_org",
+            )
+        with f4:
+            status_filter = st.selectbox(
+                "Verification Status",
+                ["All"] + VERIFICATION_STATUSES,
+                key="adm_ach_status",
+            )
+
+        try:
+            with get_db_session() as session:
+                records = list_all_achievements(
+                    session,
+                    student_query=student_q,
+                    achievement_type=cat_filter,
+                    organization=org_filter,
+                    status=status_filter,
+                )
+        except Exception as exc:
+            st.error(f"Error querying achievement submissions: {exc}")
+            return
+
+        if not records:
+            st.info("No achievement submissions match the selected filters.")
+            return
+
+        table_df = pd.DataFrame(
+            [
+                {
+                    "ID": r.verification_id,
+                    "Roll No": r.student.roll_number,
+                    "Student": r.student.full_name,
+                    "Category": r.achievement_type,
+                    "Title": r.title,
+                    "Organization": r.organization,
+                    "Completed": str(r.completion_date),
+                    "Status": r.status,
+                    "Method": r.verification_method or "-",
+                    "Submitted": r.submitted_at.strftime("%Y-%m-%d %H:%M"),
+                }
+                for r in records
+            ]
+        )
+        st.dataframe(table_df, width="stretch", hide_index=True)
+
+    with st.container(border=True):
+        st.subheader("Open Submission & Evidence Review")
+        rec_map = {
+            f"#{r.verification_id} — {r.student.roll_number} ({r.student.full_name}) | "
+            f"{r.title} [{r.status}]": r
+            for r in records
+        }
+        selected_label = st.selectbox(
+            "Select Submission to Review",
+            list(rec_map.keys()),
+            key="adm_ach_select",
+        )
+        sel = rec_map[selected_label]
+
+        col_info, col_preview = st.columns([1.05, 1.15], gap="large")
+
+        with col_info:
+            badge_html = verification_status_badge_html(sel.status)
+            st.markdown(
+                f"<strong>Submission #{sel.verification_id}</strong> &nbsp; {badge_html}",
+                unsafe_allow_html=True,
+            )
+            st.markdown("##### Student Information")
+            stu_info_df = pd.DataFrame(
+                [
+                    {"Field": "Student Name", "Value": sel.student.full_name},
+                    {"Field": "Roll Number", "Value": sel.student.roll_number},
+                    {"Field": "Email", "Value": sel.student.email},
+                    {
+                        "Field": "Branch & Batch",
+                        "Value": f"{sel.student.branch} • Batch {sel.student.graduation_year}",
+                    },
+                    {"Field": "CGPA", "Value": f"{float(sel.student.cgpa):.2f}"},
+                ]
+            )
+            st.dataframe(stu_info_df, width="stretch", hide_index=True)
+
+            st.markdown("##### Achievement Details")
+            ach_info_df = pd.DataFrame(
+                [
+                    {"Field": "Title", "Value": sel.title},
+                    {"Field": "Category", "Value": sel.achievement_type},
+                    {"Field": "Issuing Organization", "Value": sel.organization},
+                    {"Field": "Completion Date", "Value": str(sel.completion_date)},
+                    {"Field": "Certificate ID", "Value": sel.certificate_id or "Not Provided"},
+                    {
+                        "Field": "Verification URL",
+                        "Value": sel.verification_url or "Not Provided",
+                    },
+                    {
+                        "Field": "Submitted On",
+                        "Value": sel.submitted_at.strftime("%Y-%m-%d %H:%M"),
+                    },
+                    {
+                        "Field": "Reviewed On",
+                        "Value": sel.reviewed_at.strftime("%Y-%m-%d %H:%M")
+                        if sel.reviewed_at
+                        else "Not Reviewed Yet",
+                    },
+                    {
+                        "Field": "Verification Method",
+                        "Value": sel.verification_method or "Pending Review",
+                    },
+                ]
+            )
+            st.dataframe(ach_info_df, width="stretch", hide_index=True)
+
+            if sel.verification_url:
+                st.markdown(
+                    f"Official Verification URL: [{html.escape(sel.verification_url)}]({sel.verification_url})"
+                )
+            if sel.student_notes:
+                st.info(f"Student Notes / Clarification: {sel.student_notes}")
+            if sel.admin_remarks:
+                st.caption(f"Current Admin Remarks: {sel.admin_remarks}")
+
+            with st.expander("Audit History"):
+                if sel.audit_logs:
+                    audit_df = pd.DataFrame(
+                        [
+                            {
+                                "Timestamp": a.created_at.strftime("%Y-%m-%d %H:%M"),
+                                "Actor": f"{a.actor_role.title()} #{a.actor_id}",
+                                "Action": a.action,
+                                "Transition": f"{a.previous_status or 'New'} -> {a.new_status}",
+                                "Method": a.verification_method or "-",
+                                "Remarks": a.remarks or "-",
+                            }
+                            for a in sel.audit_logs
+                        ]
+                    )
+                    st.dataframe(audit_df, width="stretch", hide_index=True)
+                else:
+                    st.caption("No audit entries recorded.")
+
+        with col_preview:
+            st.markdown("##### Certificate / Supporting Document Preview")
+            try:
+                with get_db_session() as session:
+                    doc_ok, doc_msg, doc_bytes, doc_name, doc_mime = get_achievement_document(
+                        session,
+                        verification_id=sel.verification_id,
+                        actor_role="admin",
+                        actor_id=admin_id,
+                    )
+            except Exception as exc:
+                doc_ok, doc_msg, doc_bytes, doc_name, doc_mime = False, str(exc), None, None, None
+
+            if doc_ok and doc_bytes is not None and doc_name:
+                size_kb = len(doc_bytes) / 1024.0
+                st.caption(f"File: `{doc_name}` • Type: `{doc_mime}` • Size: {size_kb:.1f} KB")
+                if doc_mime in {"image/jpeg", "image/png"}:
+                    st.image(doc_bytes, caption=doc_name, width="stretch")
+                elif doc_mime == "application/pdf":
+                    b64_pdf = base64.b64encode(doc_bytes).decode("ascii")
+                    components.html(
+                        f'<embed src="data:application/pdf;base64,{b64_pdf}" '
+                        f'type="application/pdf" width="100%" height="420px" />',
+                        height=430,
+                    )
+                st.download_button(
+                    f"Download Document ({doc_name})",
+                    data=doc_bytes,
+                    file_name=doc_name,
+                    mime=doc_mime or "application/octet-stream",
+                    key=f"adm_dl_ach_{sel.verification_id}",
+                    width="stretch",
+                )
+            else:
+                st.error(f"Could not load document preview: {doc_msg}")
+
+            st.divider()
+            st.markdown("##### Admin Verification Decision")
+            st.caption(
+                "Mark Verified only after reviewing supporting evidence (certificate preview, "
+                "official URL, certificate ID, QR code, or organization confirmation)."
+            )
+            with st.form(f"adm_review_form_{sel.verification_id}"):
+                method_idx = (
+                    VERIFICATION_METHODS.index(sel.verification_method)
+                    if sel.verification_method in VERIFICATION_METHODS
+                    else 0
+                )
+                chosen_method = st.selectbox(
+                    "Verification Method*",
+                    VERIFICATION_METHODS,
+                    index=method_idx,
+                    key=f"adm_method_{sel.verification_id}",
+                )
+                remarks_input = st.text_area(
+                    "Admin Remarks (Required for Reject and Request More Information)",
+                    value=sel.admin_remarks or "",
+                    placeholder="Document evidence checked, reason for rejection, or clarification needed.",
+                    key=f"adm_remarks_{sel.verification_id}",
+                    height=95,
+                )
+
+                b_ver, b_rej, b_info = st.columns(3)
+                btn_verify = b_ver.form_submit_button(
+                    "Verify", type="primary", width="stretch"
+                )
+                btn_reject = b_rej.form_submit_button(
+                    "Reject", width="stretch"
+                )
+                btn_more = b_info.form_submit_button(
+                    "Request More Information", width="stretch"
+                )
+
+                chosen_action = None
+                if btn_verify:
+                    chosen_action = "Verify"
+                elif btn_reject:
+                    chosen_action = "Reject"
+                elif btn_more:
+                    chosen_action = "Request More Information"
+
+                if chosen_action is not None:
+                    try:
+                        with get_db_session() as session:
+                            ok, msg = review_achievement(
+                                session,
+                                verification_id=sel.verification_id,
+                                admin_id=admin_id,
+                                action=chosen_action,
+                                verification_method=chosen_method,
+                                admin_remarks=remarks_input,
+                            )
+                        if ok:
+                            st.success(msg)
+                            st.rerun()
+                        else:
+                            st.error(msg)
+                    except Exception as exc:
+                        st.error(f"Verification update failed: {exc}")
 
 
 if __name__ == "__main__":

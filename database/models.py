@@ -75,6 +75,9 @@ class Student(Base):
     applications: Mapped[list["Application"]] = relationship(
         back_populates="student", cascade="all, delete-orphan"
     )
+    achievement_verifications: Mapped[list["AchievementVerification"]] = relationship(
+        back_populates="student", cascade="all, delete-orphan"
+    )
 
 
 class Admin(Base):
@@ -96,6 +99,9 @@ class Admin(Base):
     )
 
     created_drives: Mapped[list["PlacementDrive"]] = relationship(back_populates="created_by_admin")
+    reviewed_verifications: Mapped[list["AchievementVerification"]] = relationship(
+        back_populates="reviewed_by_admin"
+    )
 
 
 class Company(Base):
@@ -235,3 +241,84 @@ class Certification(Base):
     issue_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     student: Mapped["Student"] = relationship(back_populates="certifications")
+
+
+class AchievementVerification(Base):
+    """Student achievement submission and admin verification workflow record."""
+
+    __tablename__ = "achievement_verifications"
+    __table_args__ = (
+        Index(
+            "ix_achievement_verif_student_status",
+            "student_id",
+            "status",
+        ),
+    )
+
+    verification_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    student_id: Mapped[int] = mapped_column(
+        ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    achievement_type: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    organization: Mapped[str] = mapped_column(String(150), nullable=False, index=True)
+    completion_date: Mapped[date] = mapped_column(Date, nullable=False)
+    certificate_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    verification_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    document_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    document_original_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    document_mime_type: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    document_size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    student_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    verification_method: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="Pending Verification", index=True
+    )
+    admin_id: Mapped[int | None] = mapped_column(
+        ForeignKey("admins.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    admin_remarks: Mapped[str | None] = mapped_column(Text, nullable=True)
+    submitted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    student: Mapped["Student"] = relationship(back_populates="achievement_verifications")
+    reviewed_by_admin: Mapped["Admin | None"] = relationship(
+        back_populates="reviewed_verifications"
+    )
+    audit_logs: Mapped[list["AchievementVerificationAudit"]] = relationship(
+        back_populates="verification",
+        cascade="all, delete-orphan",
+        order_by="AchievementVerificationAudit.created_at.desc(), AchievementVerificationAudit.audit_id.desc()",
+    )
+
+
+class AchievementVerificationAudit(Base):
+    """Immutable audit history for achievement verification submissions and admin decisions."""
+
+    __tablename__ = "achievement_verification_audits"
+
+    audit_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    verification_id: Mapped[int] = mapped_column(
+        ForeignKey("achievement_verifications.verification_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    actor_role: Mapped[str] = mapped_column(String(20), nullable=False)
+    actor_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    action: Mapped[str] = mapped_column(String(60), nullable=False)
+    previous_status: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    new_status: Mapped[str] = mapped_column(String(40), nullable=False)
+    verification_method: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    remarks: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    verification: Mapped["AchievementVerification"] = relationship(back_populates="audit_logs")

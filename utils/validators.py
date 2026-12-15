@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import re
+from pathlib import Path
+from urllib.parse import urlparse
+
+from PIL import Image, UnidentifiedImageError
+
+from config import ALLOWED_ACHIEVEMENT_EXTENSIONS, MAX_ACHIEVEMENT_FILE_SIZE_BYTES
 
 BRANCH_NORMALIZATION_MAP: dict[str, str] = {
     "cse": "CSE",
@@ -116,3 +123,89 @@ def validate_package_lpa(package_lpa: float | int | None) -> tuple[bool, str]:
     if value < 0 or value > 250:
         return False, "Package (LPA) must be between 0 and 250 LPA."
     return True, ""
+
+
+def validate_verification_url(url: str | None) -> tuple[bool, str]:
+    """Validate an optional official credential verification URL."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return True, ""
+    if any(ch.isspace() for ch in cleaned):
+        return False, "Verification URL cannot contain spaces."
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return False, "Verification URL must start with http:// or https:// and include a valid domain."
+    return True, ""
+
+
+_BLOCKED_EXECUTABLE_SIGNATURES: tuple[bytes, ...] = (
+    b"MZ",          # Windows PE / EXE / DLL
+    b"\x7fELF",     # Linux ELF executable
+    b"#!",          # Shell / script shebang
+    b"\xfe\xed\xfa",
+    b"\xcf\xfa\xed\xfe",
+    b"PK\x03\x04",  # ZIP / JAR / Office macro archive
+)
+
+_BLOCKED_EXECUTABLE_EXTENSIONS: set[str] = {
+    ".exe", ".dll", ".bat", ".cmd", ".sh", ".ps1", ".msi", ".vbs",
+    ".js", ".jsx", ".ts", ".py", ".php", ".pl", ".rb", ".jar",
+    ".com", ".scr", ".pif", ".hta", ".html", ".htm", ".svg",
+}
+
+
+def validate_uploaded_achievement_file(
+    filename: str | None,
+    file_bytes: bytes | None,
+    *,
+    max_size_bytes: int = MAX_ACHIEVEMENT_FILE_SIZE_BYTES,
+) -> tuple[bool, str, str]:
+    """Validate uploaded PDF/JPG/PNG achievement evidence and reject executables.
+
+    Returns (is_valid, error_message, mime_type).
+    """
+    if not filename or not str(filename).strip():
+        return False, "Supporting certificate or document file is required.", ""
+
+    clean_name = Path(str(filename).strip()).name
+    ext = Path(clean_name).suffix.lower()
+
+    if ext in _BLOCKED_EXECUTABLE_EXTENSIONS:
+        return False, f"Executable or script files ('{ext}') are strictly prohibited.", ""
+
+    if ext not in ALLOWED_ACHIEVEMENT_EXTENSIONS:
+        allowed = ", ".join(ALLOWED_ACHIEVEMENT_EXTENSIONS)
+        return False, f"Unsupported file type '{ext or 'unknown'}'. Allowed formats: {allowed}.", ""
+
+    if not file_bytes:
+        return False, "Uploaded file is empty.", ""
+
+    if len(file_bytes) > max_size_bytes:
+        max_mb = max_size_bytes / (1024 * 1024)
+        return False, f"File exceeds the maximum allowed size of {max_mb:.1f} MB.", ""
+
+    for sig in _BLOCKED_EXECUTABLE_SIGNATURES:
+        if file_bytes.startswith(sig):
+            return False, "Executable or archive content detected; upload rejected.", ""
+
+    if ext == ".pdf":
+        header_window = file_bytes[:16]
+        if b"%PDF-" not in header_window:
+            return False, "Invalid PDF file: missing %PDF header.", ""
+        return True, "", "application/pdf"
+
+    # Validate raster image integrity with Pillow
+    try:
+        with Image.open(io.BytesIO(file_bytes)) as img:
+            img.verify()
+            fmt = (img.format or "").upper()
+    except (UnidentifiedImageError, OSError, ValueError):
+        return False, "Invalid or corrupted image file.", ""
+
+    if ext in {".jpg", ".jpeg"} and fmt != "JPEG":
+        return False, "File content does not match JPEG image format.", ""
+    if ext == ".png" and fmt != "PNG":
+        return False, "File content does not match PNG image format.", ""
+
+    mime = "image/jpeg" if ext in {".jpg", ".jpeg"} else "image/png"
+    return True, "", mime

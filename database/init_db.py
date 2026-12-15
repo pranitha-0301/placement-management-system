@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import argparse
 from datetime import date, timedelta
+from io import BytesIO
 from pathlib import Path
 
 import pandas as pd
+from PIL import Image, ImageDraw
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import selectinload
 
-from config import DB_NAME
+from config import DB_NAME, get_dev_test_accounts
 from database.connection import get_db_session, get_engine, test_connection
 from database.models import (
+    AchievementVerification,
+    AchievementVerificationAudit,
     Admin,
     Application,
     Base,
@@ -22,6 +26,7 @@ from database.models import (
     Student,
     StudentSkill,
 )
+from modules.achievements import review_achievement, submit_achievement
 from modules.authentication import hash_password
 from modules.eligibility import evaluate_eligibility
 from utils.data_cleaning import (
@@ -30,8 +35,9 @@ from utils.data_cleaning import (
     clean_all_datasets,
 )
 
-SEED_ADMIN_PASSWORD = "Admin@2026"
-SEED_STUDENT_PASSWORD = "Student@2026"
+_dev_accounts = get_dev_test_accounts()
+SEED_ADMIN_PASSWORD = _dev_accounts.get("admin", {}).get("password", "Admin@2026")
+SEED_STUDENT_PASSWORD = _dev_accounts.get("student_btech", {}).get("password", "Student@2026")
 
 FIRST_NAMES = [
     "Aarav", "Ananya", "Rohan", "Priya", "Vikram", "Sneha", "Aditya", "Kavya",
@@ -556,6 +562,277 @@ def _seed_companies_drives_applications(session, admin: Admin) -> None:
     session.flush()
 
 
+def _build_demo_certificate_png(
+    student_name: str,
+    roll_number: str,
+    title: str,
+    organization: str,
+    category: str,
+    completion_dt: date,
+    cert_id: str | None,
+) -> bytes:
+    """Generate a clean sample certificate PNG image for seeded demo verifications."""
+    img = Image.new("RGB", (920, 580), color=(248, 250, 252))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([18, 18, 902, 562], outline=(15, 41, 66), width=6)
+    draw.rectangle([32, 32, 888, 548], outline=(29, 78, 216), width=2)
+    draw.rectangle([32, 32, 888, 118], fill=(15, 41, 66))
+    draw.text((64, 62), f"{organization.upper()}  |  OFFICIAL {category.upper()} RECORD", fill=(255, 255, 255))
+    draw.text((64, 155), "CERTIFICATE OF ACHIEVEMENT", fill=(29, 78, 216))
+    draw.text((64, 210), f"Awarded to: {student_name} ({roll_number})", fill=(15, 41, 66))
+    draw.text((64, 260), f"Achievement: {title}", fill=(30, 41, 59))
+    draw.text((64, 310), f"Issuing Organization: {organization}", fill=(51, 65, 85))
+    draw.text((64, 355), f"Completion Date: {completion_dt.isoformat()}", fill=(51, 65, 85))
+    if cert_id:
+        draw.text((64, 400), f"Credential ID: {cert_id}", fill=(51, 65, 85))
+    draw.line([(64, 465), (856, 465)], fill=(203, 213, 225), width=2)
+    draw.text((64, 488), "Sample document generated for Placement Drive Management System demo", fill=(100, 116, 139))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _build_demo_certificate_pdf(
+    student_name: str,
+    title: str,
+    organization: str,
+    completion_dt: date,
+) -> bytes:
+    """Generate a valid minimal PDF certificate document for demo verification records."""
+    safe = lambda s: s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    text_stream = (
+        "BT\n"
+        "/F1 18 Tf\n"
+        "50 740 Td\n"
+        f"({safe(organization)} - Official Document) Tj\n"
+        "/F1 14 Tf\n"
+        "0 -40 Td\n"
+        f"(Recipient: {safe(student_name)}) Tj\n"
+        "0 -28 Td\n"
+        f"(Achievement: {safe(title)}) Tj\n"
+        "0 -28 Td\n"
+        f"(Completed: {completion_dt.isoformat()}) Tj\n"
+        "ET\n"
+    ).encode("latin-1", errors="replace")
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        f"4 0 obj\n<< /Length {len(text_stream)} >>\nstream\n".encode("ascii") + text_stream + b"endstream\nendobj\n",
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(out)
+
+
+def _seed_achievement_verifications(session, admin: Admin) -> None:
+    """Seed realistic achievement verification submissions and review decisions if table is empty."""
+    existing_count = (
+        session.execute(select(func.count(AchievementVerification.verification_id))).scalar_one()
+        or 0
+    )
+    if existing_count > 0:
+        return
+
+    btech_demo = session.execute(
+        select(Student).where(Student.email == "aarav.sharma@university.edu")
+    ).scalar_one_or_none()
+    pg_demo = session.execute(
+        select(Student).where(Student.email == "rohan.mehta@university.edu")
+    ).scalar_one_or_none()
+    other_students = list(
+        session.execute(
+            select(Student)
+            .where(Student.email.notin_(["aarav.sharma@university.edu", "rohan.mehta@university.edu"]))
+            .order_by(Student.id.asc())
+            .limit(4)
+        )
+        .scalars()
+        .all()
+    )
+
+    pool = [s for s in [btech_demo, pg_demo, *other_students] if s is not None]
+    if not pool:
+        return
+
+    def _pick(idx: int) -> Student:
+        return pool[idx % len(pool)]
+
+    today = date.today()
+    demo_specs = [
+        {
+            "student": _pick(0),
+            "category": "Certification",
+            "title": "AWS Certified Cloud Practitioner",
+            "organization": "Amazon Web Services",
+            "completion_date": today - timedelta(days=95),
+            "certificate_id": "AWS-CCP-2026-8841",
+            "verification_url": "https://aws.amazon.com/verification/AWS-CCP-2026-8841",
+            "student_notes": "Completed AWS Cloud Practitioner CLF-C02 exam.",
+            "ext": "png",
+            "action": "Verify",
+            "method": "Official credential verification URL",
+            "remarks": "Credential confirmed directly via official AWS verification registry.",
+        },
+        {
+            "student": _pick(0),
+            "category": "Internship",
+            "title": "Backend Platform Engineering Intern",
+            "organization": "NovaTech Systems",
+            "completion_date": today - timedelta(days=45),
+            "certificate_id": "NTS-INT-2026-119",
+            "verification_url": None,
+            "student_notes": "8-week summer internship working on FastAPI & PostgreSQL microservices.",
+            "ext": "pdf",
+            "action": None,
+            "method": None,
+            "remarks": None,
+        },
+        {
+            "student": _pick(0),
+            "category": "Hackathon",
+            "title": "Smart India Hackathon — Grand Finalist",
+            "organization": "Ministry of Education Innovation Cell",
+            "completion_date": today - timedelta(days=60),
+            "certificate_id": "SIH-2026-GF-302",
+            "verification_url": "https://sih.gov.in/verify/SIH-2026-GF-302",
+            "student_notes": "Team Lead for campus placement automation track.",
+            "ext": "png",
+            "action": "Request More Information",
+            "method": "QR code verification",
+            "remarks": "Please upload a clearer scan showing the bottom-right verification QR code.",
+        },
+        {
+            "student": _pick(1),
+            "category": "Internship",
+            "title": "Business & Risk Analytics Intern",
+            "organization": "FinPulse Analytics",
+            "completion_date": today - timedelta(days=75),
+            "certificate_id": "FPA-2026-4412",
+            "verification_url": None,
+            "student_notes": "Completed 12-week PG analytics internship in Mumbai.",
+            "ext": "png",
+            "action": "Verify",
+            "method": "Issuing organization confirmation",
+            "remarks": "Confirmed internship tenure and completion letter with FinPulse HR.",
+        },
+        {
+            "student": _pick(1),
+            "category": "Certification",
+            "title": "Google Cloud Digital Leader",
+            "organization": "Google Cloud",
+            "completion_date": today - timedelta(days=30),
+            "certificate_id": "GCP-DL-77210",
+            "verification_url": "https://www.credential.net/77210",
+            "student_notes": "Cloud strategy and data governance certification.",
+            "ext": "pdf",
+            "action": None,
+            "method": None,
+            "remarks": None,
+        },
+        {
+            "student": _pick(2),
+            "category": "Hackathon",
+            "title": "National FinTech Ideathon — 1st Runner Up",
+            "organization": "NPCI & IIT Madras",
+            "completion_date": today - timedelta(days=110),
+            "certificate_id": "NPCI-FIN-2026-09",
+            "verification_url": None,
+            "student_notes": "Built real-time UPI fraud anomaly scoring prototype.",
+            "ext": "png",
+            "action": "Verify",
+            "method": "Manual certificate review",
+            "remarks": "Signed certificate details, seal, and event roster verified manually.",
+        },
+        {
+            "student": _pick(3),
+            "category": "Certification",
+            "title": "Oracle Database SQL Certified Associate",
+            "organization": "Oracle Academy",
+            "completion_date": today - timedelta(days=52),
+            "certificate_id": "ORA-SQL-55901",
+            "verification_url": "https://catalog-education.oracle.com/verify/ORA-SQL-55901",
+            "student_notes": "Completed SQL fundamentals and query tuning certification.",
+            "ext": "png",
+            "action": "Verify",
+            "method": "Certificate ID verification",
+            "remarks": "Certificate ID validated against Oracle Academy issuance format.",
+        },
+        {
+            "student": _pick(4),
+            "category": "Other",
+            "title": "Open Source Campus Maintainer Fellowship",
+            "organization": "Campus Tech Society",
+            "completion_date": today - timedelta(days=20),
+            "certificate_id": None,
+            "verification_url": None,
+            "student_notes": "Maintained campus open-source portal repositories.",
+            "ext": "png",
+            "action": "Reject",
+            "method": "Manual certificate review",
+            "remarks": "Submitted document lacks faculty advisor signature and verifiable event dates.",
+        },
+    ]
+
+    for idx, spec in enumerate(demo_specs, start=1):
+        stu: Student = spec["student"]
+        if spec["ext"] == "pdf":
+            doc_bytes = _build_demo_certificate_pdf(
+                stu.full_name,
+                spec["title"],
+                spec["organization"],
+                spec["completion_date"],
+            )
+            doc_name = f"demo_achievement_{idx}.pdf"
+        else:
+            doc_bytes = _build_demo_certificate_png(
+                stu.full_name,
+                stu.roll_number,
+                spec["title"],
+                spec["organization"],
+                spec["category"],
+                spec["completion_date"],
+                spec["certificate_id"],
+            )
+            doc_name = f"demo_achievement_{idx}.png"
+
+        ok_sub, _, rec = submit_achievement(
+            session,
+            student_id=stu.id,
+            achievement_type=spec["category"],
+            title=spec["title"],
+            organization=spec["organization"],
+            completion_date=spec["completion_date"],
+            certificate_id=spec["certificate_id"],
+            verification_url=spec["verification_url"],
+            document_name=doc_name,
+            document_bytes=doc_bytes,
+            student_notes=spec["student_notes"],
+        )
+        if ok_sub and rec is not None and spec["action"] is not None:
+            review_achievement(
+                session,
+                verification_id=rec.verification_id,
+                admin_id=admin.id,
+                action=spec["action"],
+                verification_method=spec["method"],
+                admin_remarks=spec["remarks"],
+            )
+
+    session.flush()
+
+
 def initialize_database(
     *, seed_demo_data: bool = True, refresh_seed: bool = False
 ) -> dict[str, object]:
@@ -587,6 +864,7 @@ def initialize_database(
             admin = _seed_admin(session)
             students = _seed_students_from_datasets(session)
             _seed_companies_drives_applications(session, admin)
+            _seed_achievement_verifications(session, admin)
             return {
                 "database_message": db_msg,
                 "connection_version": conn_msg,
@@ -595,6 +873,9 @@ def initialize_database(
                 "drives_in_db": session.execute(select(func.count(PlacementDrive.id))).scalar_one(),
                 "applications_in_db": session.execute(
                     select(func.count(Application.id))
+                ).scalar_one(),
+                "achievements_in_db": session.execute(
+                    select(func.count(AchievementVerification.verification_id))
                 ).scalar_one(),
                 "seeded_batch_count": len(students),
             }
